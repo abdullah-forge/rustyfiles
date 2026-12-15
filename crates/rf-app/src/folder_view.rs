@@ -1641,12 +1641,21 @@ impl FolderView {
             let s = cx.global::<crate::settings::Settings>();
             (s.default_row_size, s.default_grid_size)
         };
+        // the folder order of Settings as this view last saw it (issue 3022)
+        let mut default_order = {
+            let s = cx.global::<crate::settings::Settings>();
+            (s.folders_first, s.files_first)
+        };
         cx.observe_global::<crate::settings::Settings>(move |this, cx| {
             let s = cx.global::<crate::settings::Settings>();
             let sizes = (s.default_row_size, s.default_grid_size);
+            let order = (s.folders_first, s.files_first);
             let before = std::mem::replace(&mut default_sizes, sizes);
             if sizes != before {
                 this.default_sizes_changed(before, sizes, cx);
+            }
+            if order != std::mem::replace(&mut default_order, order) {
+                this.default_order_changed(order, cx);
             }
             let s = cx.global::<crate::settings::Settings>();
             let (hidden, system, dot) = (s.show_hidden, s.show_system_files, !s.show_dot_files);
@@ -4283,6 +4292,30 @@ impl FolderView {
         }
         self.row_size = row;
         self.grid_size = grid;
+    }
+
+    /// Settings › Folders first (or Files first) was switched: a folder shown with the defaults (no layout of its own) takes the new
+    /// order now, not only when it is opened again (issue 3022: "turning off Folders First doesn't change the order"; the view had
+    /// read the setting once, when it was made, and a sort clicked afterwards kept that order).
+    ///
+    /// A folder with a layout of its own keeps it, and so does a tab that uses one layout for every folder, as with the sizes above.
+    /// A sort by a property column or by ranks (tag, path) is left as it is: those orders are made another way.
+    fn default_order_changed(&mut self, (folders_first, files_first): (bool, bool), cx: &mut Context<Self>) {
+        if cx.global::<crate::settings::Settings>().sync_layout || self.props.stored_sort().is_some() || self.sort.key.needs_ranks() {
+            return;
+        }
+        let Some(p) = own_layout_key(self.location()) else { return };
+        if crate::layouts::get(&p, cx).is_some() {
+            return;
+        }
+        let sort = sort_with_default_order(self.sort, folders_first, files_first);
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        self.sorted_cache = None;
+        self.rebuild_visible();
+        cx.notify();
     }
 
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
@@ -11957,6 +11990,31 @@ fn cut_to_width(text: &str, avail: Pixels, width: &dyn Fn(&str) -> Pixels) -> St
 /// taken, the other stays as the shared layout has it. Pure.
 fn shared_sizes_after(shared: (u8, u8), before: (u8, u8), now: (u8, u8)) -> (u8, u8) {
     (if before.0 != now.0 { now.0 } else { shared.0 }, if before.1 != now.1 { now.1 } else { shared.1 })
+}
+
+/// `sort` with the folder order of Settings (Folders first, else Files first, else mixed); the key and direction stay. Pure.
+fn sort_with_default_order(sort: SortSpec, folders_first: bool, files_first: bool) -> SortSpec {
+    SortSpec { dirs_first: folders_first, files_first: !folders_first && files_first, ..sort }
+}
+
+#[cfg(test)]
+mod default_order_tests {
+    use super::{SortDir, SortKey, SortSpec, sort_with_default_order};
+
+    #[test]
+    fn the_folder_order_of_settings_replaces_the_views_and_the_sort_key_stays() {
+        // (issue 3022) sorted by date, newest first, with Folders first on; the setting goes off
+        let by_date = SortSpec { key: SortKey::Modified, dir: SortDir::Desc, dirs_first: true, files_first: false };
+        let mixed = sort_with_default_order(by_date, false, false);
+        assert_eq!((mixed.dirs_first, mixed.files_first), (false, false));
+        assert_eq!((mixed.key, mixed.dir), (SortKey::Modified, SortDir::Desc));
+        // Files first on, Folders first off
+        let files = sort_with_default_order(by_date, false, true);
+        assert_eq!((files.dirs_first, files.files_first), (false, true));
+        // Folders first wins when both are on, as where the default is read
+        let both = sort_with_default_order(by_date, true, true);
+        assert_eq!((both.dirs_first, both.files_first), (true, false));
+    }
 }
 
 #[cfg(test)]
